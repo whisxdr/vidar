@@ -242,6 +242,8 @@ Hand-edited values are clamped to safe ranges on load.
 | `mic_profiles` | Mode, strength (`vad_threshold`), boost and auto level last used with each microphone, by endpoint ID (with its name). The top-level values are those of the microphone in use | `{}` |
 | `pause_when_unused` | Skip the noise model and send silence while no app records from Vidar AI Microphone | `true` |
 | `cpu_fallback` | How far to step down while the processor cannot keep up: `off`, `voice` (one mode at a time, down to Voice) or `any` (down to the filter and gate alone) | `any` |
+| `wet_mix` | Share of the cleaned voice in the output, 0–1; the rest is your microphone, delayed to line up. Sound → Noise removal | `1.0` |
+| `overload_bypass` | Go fully dry for a while instead of crackling when the processor stays overloaded | `true` |
 | `input_endpoint_id`, `input_device_name` | The chosen microphone (empty: the Windows default) | — |
 
 Written by the app, not meant to be edited: `version`, `is_swapped` and `original_mic_id`

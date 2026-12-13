@@ -200,6 +200,16 @@ fn switch_row(ui: &mut egui::Ui, p: &Pal, title: &str, hint: &str, on: bool, tip
     flipped
 }
 
+/// A muted label with its value right-aligned: one line of the diagnostics card.
+fn stat_row(ui: &mut egui::Ui, p: &Pal, label: &str, value: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(ty::CAPTION).color(p.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).size(ty::CAPTION).color(color));
+        });
+    });
+}
+
 /// Segmented control (a radio group drawn as a row of buttons). Returns the index clicked,
 /// if any. `tips` (one per option, or empty) appear on hover and focus, also when the
 /// control is disabled. Selected: raised, green outline. Hover and pressed: neutral wash.
@@ -516,6 +526,9 @@ fn tone_icon(ui: &mut egui::Ui, p: &Pal, tone: Tone) {
 
 const TIP_MIC: Tip = ("Microphone", "The microphone Vidar listens to. \"Windows default microphone\" follows whatever is selected in Windows Sound settings. Bluetooth headsets sound narrower while their microphone is in use.");
 const TIP_AUTO_LEVEL: Tip = ("Auto level", "Slowly makes quiet speech louder, by up to 9 dB. It never makes loud speech louder and holds still while you are silent, so background noise is not raised. Turn it on if people say you are too quiet.");
+const TIP_WET_MIX: Tip = ("Noise removal", "How much of the cleaned voice is mixed in. At 100% you hear only the cleaned signal; lower values blend your original microphone back in, which keeps a little room noise but can sound more natural. The two paths are delay-compensated, so they never sound hollow or doubled.");
+const TIP_BYPASS: Tip = ("Bypass on overload", "If the processor cannot keep up, Vidar goes fully dry for a while instead of letting your voice crackle or drop out. You hear your raw microphone until there is room again. Turn it off to keep noise removal on at all costs.");
+const PERF_HELP: Tip = ("Performance", "How fast the processor handles each 10 ms block of audio. Real-time factor is processing time divided by 10 ms: below 1 keeps up with real time; below 0.5 leaves comfortable headroom. Latency is the delay between your microphone and what apps hear, estimated from the device buffers, the noise model and the queued audio.");
 const TIP_MIC_LEVEL: Tip = ("Microphone level", "Your microphone's own volume in Windows, the same as Input volume in Sound settings. It acts before Vidar: raise it if you sound quiet, lower it if your voice distorts. Usually better than Boost, which only makes the cleaned voice louder. Other apps, such as Discord or Teams, may change it too; Vidar shows the current value.");
 const TIP_LEVEL: Tip = ("How loud apps hear you", "Your voice after Vidar, as apps receive it. Talk normally for a few seconds. Aim for the green zone: in the grey zone people may struggle to hear you, in the red zone you may sound harsh or distorted. The white mark is where your speech usually sits.");
 const TIP_RESET: Tip = (
@@ -678,12 +691,26 @@ const COMPARE_HELP: Tip = (
     "Compare",
     "Every tile is your recording with a different mode. Each shows how much quieter your pauses got, whether your voice was kept, its delay and how much of the processor it uses; ★ marks the best one for you. Click a tile to hear it and use it.",
 );
-const METRIC_TIPS: [Tip; 4] = [
+const TIP_BLIND: Tip = (
+    "Blind test",
+    "Hides the mode names (they become A, B, C...) and the best mark, so you judge by ear alone. Turn it off to see which mode each tile is.",
+);
+const TIP_EXPORT: Tip = (
+    "Export WAVs",
+    "Saves your recording and every version, at the same loudness, as WAV files with the measured numbers in metrics.json, under Music > Vidar Comparisons.",
+);
+const METRIC_TIPS: [Tip; 5] = [
     ("Noise removed", "How much quieter your pauses became. Every 10 dB sounds about half as loud; 20 dB or more is very clean."),
     ("Voice", "How much your speech level changed. \"Voice intact\" means it stayed within 3 dB; a lower number means Vidar is also taking away some of your voice."),
     ("Delay", "Time from your mouth to the app. Under about 50 ms goes unnoticed in calls and games; Voice HD's 60 ms is fine for calls but may feel late if you hear yourself back."),
     ("Processor use", "The share of this PC's whole processor this mode uses while running, as Task Manager shows it, measured on this PC from your recording with each mode running alone. The AI model runs on a single core; the share of that core shows how much room is left."),
+    ("Loudness match", "Versions play at your recording's loudness, so switching between them compares the sound and not the level. \"Aligned\" means the version lines up with your recording within 2 ms."),
 ];
+
+/// A version's name while the blind test hides which mode it is: A, B, C...
+fn blind_name(i: usize) -> String {
+    char::from(b'A' + (i % 26) as u8).to_string()
+}
 
 fn option_name(o: &crate::worker::Option_) -> String {
     o.mode.to_string()
@@ -1745,6 +1772,11 @@ pub struct VidarWindow {
     /// seconds the "overloading" warning stays up.
     mic_level: f32,
     mic_drag: bool,
+    /// Noise-removal slider (wet share, 0..=1) while it is dragged.
+    wet_mix: f32,
+    wet_drag: bool,
+    /// Sound tab: hide which version is which while comparing.
+    blind: bool,
     clip_secs: f32,
     /// Loudness meter in Settings: the level right now and the speech level apps hear
     /// (dBFS, smoothed over a few seconds of talking; `None` until you have talked).
@@ -1868,6 +1900,9 @@ impl VidarWindow {
             last_fix: 0,
             mic_level: 0.0,
             mic_drag: false,
+            wet_mix: 1.0,
+            wet_drag: false,
+            blind: false,
             clip_secs: 0.0,
             level_now_db: -100.0,
             voice_db: None,
@@ -2169,6 +2204,171 @@ impl VidarWindow {
                 ui.label(RichText::new(note).small().color(p.warn));
             }
         });
+        ui.add_space(space::SM);
+        self.diagnostics_card(ui, p, v);
+    }
+
+    /// Live health of the running engine: frame timing, latency, and the counters that
+    /// explain glitches. Read straight from the meters so it follows the audio thread.
+    fn diagnostics_card(&mut self, ui: &mut egui::Ui, p: &Pal, v: &View) {
+        let Some(m) = v
+            .live
+            .as_ref()
+            .filter(|_| v.state == RunState::Running)
+            .map(|m| m.snapshot())
+        else {
+            return;
+        };
+        let t = m.timing;
+        let hop_us = f64::from(vidar_audio::shared::HOP_US);
+        let p99 = f64::from(t.p99_us) / hop_us;
+        let color = if m.bypassed || t.missed > 0 || p99 > 0.75 {
+            p.danger
+        } else if p99 > 0.5 {
+            p.warn
+        } else {
+            p.accent
+        };
+        let rate = f64::from(vidar_audio::wasapi::SAMPLE_RATE);
+        let ms = |samples: u32| f64::from(samples) * 1000.0 / rate;
+        let latency =
+            ms(m.capture_buffer) + ms(m.latency_samples) + ms(m.ring_fill) + ms(m.render_buffer);
+        let counter = |n: u64| if n > 0 { p.warn } else { p.text };
+        card(ui, p, |ui| {
+            section_help(ui, p, "Performance", PERF_HELP);
+            if m.bypassed {
+                banner(ui, p, Tone::Warn, |ui| {
+                    ui.label(
+                        RichText::new("Bypassed: you hear the raw microphone")
+                            .font(semi(ty::BODY))
+                            .color(p.text),
+                    );
+                    ui.label(RichText::new("The processor could not keep up, so Vidar passes your voice through untouched until it catches up.").small().color(p.muted));
+                });
+                ui.add_space(space::SM);
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{:.0}%", p99 * 100.0))
+                        .font(semi(ty::TITLE))
+                        .color(color),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new("P99 frame time").color(p.text));
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.0}% of the 10 ms budget on average",
+                            t.rtf * 100.0
+                        ))
+                        .small()
+                        .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(space::SM);
+            stat_row(
+                ui,
+                p,
+                "Mean frame",
+                &format!("{:.2} ms", t.mean_us / 1000.0),
+                p.text,
+            );
+            stat_row(
+                ui,
+                p,
+                "P95 / P99 / worst",
+                &format!(
+                    "{:.2} / {:.2} / {:.2} ms",
+                    f64::from(t.p95_us) / 1000.0,
+                    f64::from(t.p99_us) / 1000.0,
+                    f64::from(t.max_us) / 1000.0
+                ),
+                p.text,
+            );
+            stat_row(
+                ui,
+                p,
+                "Model",
+                &format!(
+                    "{:.2} ms mean / {:.2} ms P99",
+                    m.model_timing.mean_us / 1000.0,
+                    f64::from(m.model_timing.p99_us) / 1000.0
+                ),
+                p.text,
+            );
+            stat_row(
+                ui,
+                p,
+                "Missed deadlines",
+                &t.missed.to_string(),
+                if t.missed > 0 { p.danger } else { p.text },
+            );
+            stat_row(
+                ui,
+                p,
+                "Latency (estimated)",
+                &format!("{latency:.1} ms"),
+                p.text,
+            );
+            stat_row(
+                ui,
+                p,
+                "Capture / mix / queue / output",
+                &format!(
+                    "{:.1} / {:.1} / {:.1} / {:.1} ms",
+                    ms(m.capture_buffer),
+                    ms(m.latency_samples),
+                    ms(m.ring_fill),
+                    ms(m.render_buffer)
+                ),
+                p.muted,
+            );
+            stat_row(
+                ui,
+                p,
+                "Glitches / underruns / overruns",
+                &format!("{} / {} / {}", m.capture_glitches, m.underruns, m.overruns),
+                counter(m.capture_glitches + m.underruns + m.overruns),
+            );
+            stat_row(
+                ui,
+                p,
+                "Errors / restarts / fallbacks",
+                &format!("{} / {} / {}", m.errors, v.device_restarts, v.fallbacks),
+                counter(m.errors + v.device_restarts + v.fallbacks),
+            );
+            stat_row(
+                ui,
+                p,
+                "Model / backend",
+                &format!(
+                    "{} / {}",
+                    v.active_model.unwrap_or("DSP only"),
+                    if v.execution_provider.is_empty() {
+                        "DSP"
+                    } else {
+                        &v.execution_provider
+                    }
+                ),
+                p.text,
+            );
+            ui.add_space(space::SM);
+            if switch_row(
+                ui,
+                p,
+                "Bypass on overload",
+                "Go dry instead of crackling when the processor is too slow",
+                v.overload_bypass,
+                TIP_BYPASS,
+            ) {
+                self.handle.send(Cmd::SetOverloadBypass(!v.overload_bypass));
+            }
+            ui.add_space(space::XXS);
+            if link(ui, p, "Reset statistics").clicked() {
+                self.handle.send(Cmd::ResetTelemetry);
+            }
+        });
     }
 
     // ------------------------------------------------------------ Test
@@ -2314,6 +2514,17 @@ impl VidarWindow {
         };
         card(ui, p, |ui| {
             section_help(ui, p, "Compare", COMPARE_HELP);
+            if switch_row(
+                ui,
+                p,
+                "Blind test",
+                "Hide the mode names while you compare by ear",
+                self.blind,
+                TIP_BLIND,
+            ) {
+                self.blind = !self.blind;
+            }
+            ui.add_space(space::XS);
             if !t.speech_detected {
                 banner(ui, p, Tone::Warn, |ui| {
                     ui.label(
@@ -2326,6 +2537,22 @@ impl VidarWindow {
                 ui.add_space(space::SM);
             }
             self.compare_grid(ui, p, v, playing, best);
+            ui.add_space(space::SM);
+            ui.horizontal(|ui| {
+                if link(ui, p, "Export WAVs").tip(TIP_EXPORT).clicked() {
+                    self.handle.send(Cmd::ExportComparison);
+                }
+            });
+            if let Some(path) = &t.exported {
+                ui.label(
+                    RichText::new(format!("Saved: {path}"))
+                        .small()
+                        .color(p.muted),
+                );
+            }
+            if let Some(e) = &t.export_error {
+                ui.label(RichText::new(e).small().color(p.danger));
+            }
         });
         ui.add_space(space::SM);
         ui.label(
@@ -2966,14 +3193,14 @@ impl VidarWindow {
             Stroke::new(size::HAIRLINE, p.ctrl_border)
         };
         painter.rect_stroke(r, radius::MD, stroke, StrokeKind::Inside);
+        let name = if self.blind {
+            blind_name(i)
+        } else {
+            option_name(&var.option)
+        };
         if available {
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::Role::RadioButton,
-                    true,
-                    selected,
-                    option_name(&var.option),
-                )
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, name.clone())
             });
             focus_ring(ui, p, &resp, radius::MD);
         }
@@ -2981,7 +3208,7 @@ impl VidarWindow {
         painter.text(
             pos2(r.center().x, r.top() + 16.0),
             Align2::CENTER_CENTER,
-            var.option.mode,
+            name.clone(),
             semi(ty::BODY),
             p.text,
         );
@@ -3029,8 +3256,15 @@ impl VidarWindow {
             vcolor,
         );
         for (line, y) in [
-            (format!("{:.0} ms", var.delay_ms), 75.0),
-            (cpu_whole_text(var.cpu_percent), 87.0),
+            (
+                format!(
+                    "{:.0} ms · ±{:.0} dB",
+                    var.delay_ms,
+                    var.loudness_gain_db.abs()
+                ),
+                75.0,
+            ),
+            (cpu_whole_text(var.rtf * 100.0), 87.0),
         ] {
             painter.text(
                 pos2(r.center().x, r.top() + y),
@@ -3051,7 +3285,7 @@ impl VidarWindow {
             selected && playing,
             Color32::TRANSPARENT,
         );
-        if best {
+        if best && !self.blind {
             let c = r.right_top() + vec2(-12.0, 12.0);
             painter.circle_filled(c, 7.5, p.accent);
             painter.text(
@@ -3069,8 +3303,8 @@ impl VidarWindow {
         let speech = t.speech_detected;
         let resp = resp.tip_with(|ui| {
             ui.set_max_width(280.0);
-            ui.label(RichText::new(option_name(&var.option)).font(semi(ty::BODY)));
-            if best {
+            ui.label(RichText::new(name.clone()).font(semi(ty::BODY)));
+            if best && !self.blind {
                 ui.label(
                     RichText::new("★ Best for you: removes the most noise without making your voice noticeably quieter.")
                         .size(ty::CAPTION)
@@ -3097,9 +3331,23 @@ impl VidarWindow {
             ui.add_space(space::XXS);
             ui.label(
                 RichText::new(format!(
+                    "Loudness match: {:+.1} dB ({})",
+                    var.loudness_gain_db,
+                    if var.alignment_ok {
+                        "aligned"
+                    } else {
+                        "not aligned"
+                    }
+                ))
+                .size(ty::CAPTION),
+            );
+            ui.label(RichText::new(METRIC_TIPS[4].1).size(ty::CAPTION).color(p.muted));
+            ui.add_space(space::XXS);
+            ui.label(
+                RichText::new(format!(
                     "Processor: {} ({} on this PC's {} logical cores)",
-                    cpu_whole_text(var.cpu_percent),
-                    cpu_text(var.cpu_percent),
+                    cpu_whole_text(var.rtf * 100.0),
+                    cpu_text(var.rtf * 100.0),
                     cpu_count()
                 ))
                 .size(ty::CAPTION),
@@ -3555,6 +3803,27 @@ impl VidarWindow {
                     }
                     self.handle.send(Cmd::SetVad(0.70));
                 }
+            }
+
+            ui.add_space(space::SM);
+            if !self.wet_drag {
+                self.wet_mix = v.wet_mix as f32;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Noise removal").color(p.text))
+                    .tip(TIP_WET_MIX);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", self.wet_mix * 100.0))
+                            .font(semi(ty::BODY))
+                            .color(p.text),
+                    );
+                });
+            });
+            let r = styled_slider(ui, p, &mut self.wet_mix, 0.0..=1.0).tip(TIP_WET_MIX);
+            self.wet_drag = r.dragged();
+            if r.changed() {
+                self.handle.send(Cmd::SetWetMix(f64::from(self.wet_mix)));
             }
         });
     }

@@ -52,6 +52,7 @@ pub struct StreamInfo {
     pub output_channels: usize,
     pub input_low_latency_frames: Option<u32>,
     pub output_low_latency_frames: Option<u32>,
+    pub input_buffer_frames: u32,
     pub output_buffer_frames: u32,
 }
 
@@ -160,15 +161,17 @@ impl Engine {
             output_channels: 0,
             input_low_latency_frames: None,
             output_low_latency_frames: None,
+            input_buffer_frames: 0,
             output_buffer_frames: 0,
         };
         let mut failure = None;
         for _ in 0..2 {
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok((Flow::Capture, name, ch, ll, _))) => {
+                Ok(Ok((Flow::Capture, name, ch, ll, buf))) => {
                     info.input_name = name;
                     info.input_channels = ch;
                     info.input_low_latency_frames = ll;
+                    info.input_buffer_frames = buf;
                 }
                 Ok(Ok((Flow::Render, name, ch, ll, buf))) => {
                     info.output_name = name;
@@ -305,6 +308,7 @@ fn capture_thread(
     drop(ready);
     let _mmcss = MmcssGuard::pro_audio();
     meters.last_capture_ms.store(now_ms(started), Relaxed);
+    meters.capture_buffer.store(stream.buffer_frames, Relaxed);
 
     let channels = stream.channels;
     let mut emit = |frame: &[f32; FRAME_SIZE]| {
@@ -432,6 +436,7 @@ fn render_thread(
     )));
     drop(ready);
     let _mmcss = MmcssGuard::pro_audio();
+    meters.render_buffer.store(buffer, Relaxed);
     let mut last = 0.0f32;
 
     while !stop.load(Relaxed) {
@@ -469,6 +474,7 @@ fn render_thread(
         let out = unsafe { std::slice::from_raw_parts_mut(ptr, avail * channels) };
 
         let correction = drift.update(ring.slots(), avail);
+        meters.ring_fill.store(ring.slots() as u32, Relaxed);
         if !drift.primed() {
             out.fill(0.0);
         } else {

@@ -103,12 +103,22 @@ pub struct VariantView {
     pub levels_db: Arc<Vec<f32>>,
     pub noise_removed_db: f64,
     pub voice_change_db: f64,
-    pub cpu_percent: f64,
+    /// Real-time factor of the run: processing time over audio duration (lower is faster).
+    pub rtf: f64,
+    /// Time spent processing the clip, seconds.
+    pub processing_secs: f64,
     pub delay_ms: f64,
     /// Level of the speech in this version, dBFS RMS (what apps would hear while you talk),
     /// and the Boost it was made with.
     pub speech_db: Option<f64>,
     pub boost_db: f64,
+    /// Gain applied to this version when comparing, dB: brings it to the recording's
+    /// loudness so a switch does not sound louder or quieter.
+    pub loudness_gain_db: f64,
+    /// Whether this version lines up with the recording (within 2 ms).
+    pub alignment_ok: bool,
+    /// Samples this version is late (+) or early (-) against the recording.
+    pub alignment_offset: i64,
     /// Set when the option could not run (e.g. DPDFNet unavailable).
     pub unavailable: Option<String>,
 }
@@ -131,6 +141,9 @@ pub struct TestView {
     pub variants: Vec<VariantView>,
     /// False when the recording had no speech (voice figures are then meaningless).
     pub speech_detected: bool,
+    /// Where the last export went, or why it failed.
+    pub exported: Option<String>,
+    pub export_error: Option<String>,
     pub error: Option<String>,
 }
 
@@ -138,6 +151,10 @@ pub struct TestView {
 struct TestClip {
     original: Vec<f32>,
     variants: Vec<Vec<f32>>,
+    /// Loudness-matching gain per version (dB), applied when it is played.
+    gains_db: Vec<f64>,
+    /// What was measured for each version (used by the export).
+    views: Vec<VariantView>,
 }
 
 /// What the update check is doing.
@@ -207,6 +224,16 @@ pub struct View {
     /// The running engine's meters, read directly by the window at its own frame rate
     /// (`meters` above is a snapshot refreshed only every ~100 ms).
     pub live: Option<Arc<Meters>>,
+    /// Wet share of the mix, 0..=1 (1 = fully processed).
+    pub wet_mix: f64,
+    /// Let the processor go fully dry by itself on sustained overload.
+    pub overload_bypass: bool,
+    /// Device recoveries since the engine last started.
+    pub device_restarts: u64,
+    /// Times the CPU guard stepped down to a lighter mode since the engine last started.
+    pub fallbacks: u64,
+    /// Inference backend in use, e.g. "CPU (ONNX Runtime)".
+    pub execution_provider: String,
     pub test: TestView,
     pub auto_level: bool,
     /// Voice tone: the equalizer (`"auto"`, `"off"` or a preset), Podcast voice, and the
@@ -237,6 +264,12 @@ pub enum Cmd {
     SetCpuFallback(String),
     SetBoost(f64),
     SetVad(f64),
+    /// Wet share of the mix (0..=1).
+    SetWetMix(f64),
+    /// Allow the processor to bypass itself on sustained overload.
+    SetOverloadBypass(bool),
+    /// Clear the rolling timing window and deadline-miss count.
+    ResetTelemetry,
     SetEngine(String),
     SetMute(bool),
     SetStartWithWindows(bool),
@@ -257,6 +290,8 @@ pub enum Cmd {
     ApplyOption(usize),
     /// Stop playback, or discard a recording or analysis in progress.
     StopTest,
+    /// Save the recording and every version as WAV files, with metrics.json, in Music.
+    ExportComparison,
     SetAutoLevel(bool),
     /// Voice tone: the equalizer (`"auto"` for Auto tone, `"off"` or a preset name).
     SetMicFix(String),
@@ -871,6 +906,9 @@ impl Core {
         self.publish(|v| {
             v.active_model = active.map(|m| m.as_str());
             v.cpu_note = note;
+            if step > 0 {
+                v.fallbacks += 1;
+            }
         });
     }
 
@@ -938,10 +976,18 @@ impl Core {
                 self.engine = Some(engine);
                 self.recover = None;
                 let model_name = active.map(|m| m.as_str());
+                let provider = if active.is_some() {
+                    "CPU (ONNX Runtime)"
+                } else {
+                    "DSP only"
+                };
                 self.publish(|v| {
                     v.state = RunState::Running;
                     v.active_model = model_name;
                     v.live = Some(live);
+                    v.device_restarts = 0;
+                    v.fallbacks = 0;
+                    v.execution_provider = provider.into();
                 });
 
                 // While active, Vidar AI Microphone is the Windows default; stop, quit and
@@ -1057,6 +1103,7 @@ impl Core {
             }
             self.set_idle_off();
             self.restore_mic();
+            self.publish(|v| v.device_restarts += 1);
             let attempts = self.recover.map_or(0, |(_, n)| n);
             self.recover = Some((Instant::now(), attempts + 1));
             let msg = match health {
@@ -1242,10 +1289,14 @@ impl Core {
                             levels_db: Arc::new(voice_test::levels_db(&out.samples, 300)),
                             noise_removed_db: m.noise_removed_db,
                             voice_change_db: m.voice_change_db,
-                            cpu_percent: out.cpu_percent,
+                            rtf: out.rtf,
+                            processing_secs: out.processing_secs,
                             delay_ms: out.delay_ms,
-                            speech_db: speech_level_db(&out.samples, &probs),
+                            speech_db: voice_test::speech_level_db(&out.samples, &probs),
                             boost_db: settings.mic_boost_db,
+                            loudness_gain_db: 0.0,
+                            alignment_ok: true,
+                            alignment_offset: 0,
                             unavailable,
                         };
                         if let Ok(mut slot) = slots[i].lock() {
@@ -1294,17 +1345,29 @@ impl Core {
                     None
                 };
                 let out = voice_test::process(timing_clip, settings, model);
-                timed.push((option.engine, out.cpu_percent));
+                timed.push((option.engine, out.rtf));
             }
             for w in &mut views {
                 if let Some((_, c)) = timed.iter().find(|(e, _)| *e == w.option.engine) {
-                    w.cpu_percent = *c;
+                    w.rtf = *c;
                 }
+            }
+            // Alignment and loudness matching are properties of the whole clip: measured
+            // once here, they make switching between versions fair and seamless.
+            let mut gains_db = Vec::with_capacity(views.len());
+            for (w, samples) in views.iter_mut().zip(&processed) {
+                let a = voice_test::alignment(&original, samples);
+                w.alignment_ok = a.ok;
+                w.alignment_offset = a.offset;
+                w.loudness_gain_db = voice_test::loudness_gain_db(&original, samples);
+                gains_db.push(w.loudness_gain_db);
             }
             if let Ok(mut slot) = clip.lock() {
                 *slot = Some(Arc::new(TestClip {
                     original,
                     variants: processed,
+                    gains_db,
+                    views: views.clone(),
                 }));
             }
             notify(&|v| {
@@ -1404,8 +1467,19 @@ impl Core {
                     }
                 }
             };
+            // Versions play loudness-matched to the recording, so switching between them
+            // compares the sound and not the level.
+            let matched: Vec<Vec<f32>> = clip
+                .variants
+                .iter()
+                .zip(&clip.gains_db)
+                .map(|(samples, &g)| {
+                    let gain = 10f32.powf((g / 20.0) as f32);
+                    samples.iter().map(|&s| s * gain).collect()
+                })
+                .collect();
             let tracks: Vec<&[f32]> = std::iter::once(clip.original.as_slice())
-                .chain(clip.variants.iter().map(Vec::as_slice))
+                .chain(matched.iter().map(Vec::as_slice))
                 .collect();
             let pb = voice_test::Playback {
                 tracks: &tracks,
@@ -1427,6 +1501,54 @@ impl Core {
                 }
             });
             busy.store(false, Relaxed);
+        });
+    }
+
+    /// Write the recording, every version (loudness-matched) and the measured numbers to a
+    /// folder in Music, on a background thread.
+    fn export_comparison(&mut self) {
+        let Some(clip) = self.clip.lock().ok().and_then(|c| c.clone()) else {
+            return;
+        };
+        if clip.variants.is_empty() {
+            return;
+        }
+        let (view, repaint) = (self.view.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let variants: Vec<(String, Vec<f32>)> = clip
+                .variants
+                .iter()
+                .zip(&clip.gains_db)
+                .enumerate()
+                .map(|(i, (samples, &g))| {
+                    let name = clip
+                        .views
+                        .get(i)
+                        .map_or_else(|| format!("variant-{i}"), |v| v.option.engine.into());
+                    let gain = 10f32.powf((g / 20.0) as f32);
+                    (name, samples.iter().map(|&s| s * gain).collect())
+                })
+                .collect();
+            let dir = comparison_dir();
+            let result =
+                crate::comparison_export::export(&dir, &clip.original, &variants, &clip.views);
+            if let Ok(mut v) = view.lock() {
+                match result {
+                    Ok(path) => {
+                        v.test.exported = Some(path.display().to_string());
+                        v.test.export_error = None;
+                    }
+                    Err(e) => {
+                        v.test.exported = None;
+                        v.test.export_error = Some(format!("Could not export: {e}"));
+                    }
+                }
+            }
+            if let Ok(c) = repaint.lock() {
+                if let Some(c) = c.as_ref() {
+                    c.request_repaint();
+                }
+            }
         });
     }
 
@@ -1670,6 +1792,28 @@ impl Core {
                 self.save_later();
                 self.publish(|v| v.vad_threshold = t);
             }
+            Cmd::SetWetMix(m) => {
+                let m = m.clamp(0.0, 1.0);
+                self.cfg.wet_mix = m;
+                if let Some(e) = &self.engine {
+                    e.controls().wet_mix.set(m);
+                }
+                self.save_later();
+                self.publish(|v| v.wet_mix = m);
+            }
+            Cmd::SetOverloadBypass(on) => {
+                self.cfg.overload_bypass = on;
+                if let Some(e) = &self.engine {
+                    e.controls().overload_bypass.store(on, Relaxed);
+                }
+                self.save_later();
+                self.publish(|v| v.overload_bypass = on);
+            }
+            Cmd::ResetTelemetry => {
+                if let Some(e) = &self.engine {
+                    e.meters().reset_stats();
+                }
+            }
             Cmd::SetEngine(name) => {
                 self.cfg.denoise_engine = name.clone();
                 self.cfg.sanitize();
@@ -1738,6 +1882,7 @@ impl Core {
                 }
             }
             Cmd::StopTest => self.test_cancel.store(true, Relaxed),
+            Cmd::ExportComparison => self.export_comparison(),
             Cmd::SetAutoLevel(on) => {
                 self.cfg.auto_level = on;
                 self.remember_profile();
@@ -1857,6 +2002,11 @@ pub fn spawn(
         start_with_windows: crate::autostart::is_enabled(),
         meters: None,
         live: None,
+        wet_mix: cfg.wet_mix,
+        overload_bypass: cfg.overload_bypass,
+        device_restarts: 0,
+        fallbacks: 0,
+        execution_provider: String::new(),
         test: TestView::default(),
         auto_level: cfg.auto_level,
         mic_fix: cfg.mic_fix.clone(),
@@ -1999,27 +2149,18 @@ fn run(
     info!("worker stopped");
 }
 
-/// RNNoise's voice probability for each 480-sample frame: tells the test which frames are
-/// speech and which are noise. Levels alone would mistake clicks and bumps for speech.
-/// RMS level in dBFS of the 10 ms frames of `samples` where `probs` says someone talks, or
-/// `None` when there is too little speech.
-fn speech_level_db(samples: &[f32], probs: &[f64]) -> Option<f64> {
-    use vidar_dsp::FRAME_SIZE;
-    let (mut sum, mut n) = (0.0f64, 0usize);
-    for (frame, &p) in samples.as_chunks::<FRAME_SIZE>().0.iter().zip(probs) {
-        let pw = frame
-            .iter()
-            .map(|&x| f64::from(x) * f64::from(x))
-            .sum::<f64>()
-            / FRAME_SIZE as f64;
-        if p > 0.6 && pw > 1e-7 {
-            sum += pw;
-            n += 1;
-        }
-    }
-    (n >= 40).then(|| 10.0 * (sum / n as f64).log10())
+/// Where an export goes: a folder in Music, so the WAV files are easy to find and play.
+fn comparison_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Music")
+        .join("Vidar Comparisons")
+        .join("comparison")
 }
 
+/// RNNoise's voice probability for each 480-sample frame: tells the test which frames are
+/// speech and which are noise. Levels alone would mistake clicks and bumps for speech.
 fn speech_probabilities(samples: &[f32]) -> Vec<f64> {
     use vidar_dsp::{Denoiser, FRAME_SIZE, PCM_SCALE};
     let Ok(mut rn) = vidar_denoise::RnNoise::new() else {
@@ -2057,6 +2198,14 @@ mod tests {
             overruns: 0,
             drift_ppm: 0,
             errors: 0,
+            mix_wet: 1.0,
+            bypassed: false,
+            latency_samples: 0,
+            timing: vidar_audio::shared::TimingStats::default(),
+            model_timing: vidar_audio::shared::TimingStats::default(),
+            ring_fill: 0,
+            capture_buffer: 0,
+            render_buffer: 0,
         }
     }
 

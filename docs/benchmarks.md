@@ -330,7 +330,9 @@ with its confidence interval.
   emotional speech that VoiceBank lacks.
 - **A listening test.** The export is ready; it needs listeners.
 - **Spectral speech detection for Voice HD** (`voice_hd_spectral`). If it scores as well as
-  the RNNoise detector, Voice HD can stop running RNNoise alongside DPDFNet.
+  the RNNoise detector, Voice HD can stop running RNNoise alongside DPDFNet. Not re-measured
+  for the comparison changes: the data sets are not in this checkout, so no new numbers are
+  reported rather than guessed ones.
 - **The de-clicker after DPDFNet** (`voice_hd_no_declick`) and **Voice HD+, the larger model**
   (`voice_hd_8`), on the new scores. Both have been run on MS-SNSD PESQ and STOI only.
 - **Processor use on a laptop CPU**: the figures above are from a fast desktop, and on a

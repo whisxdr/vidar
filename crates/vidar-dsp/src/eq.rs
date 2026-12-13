@@ -341,8 +341,9 @@ fn solve(mut m: [[f64; EQ_BANDS]; EQ_BANDS], mut y: [f64; EQ_BANDS]) -> Option<[
         for r in 0..EQ_BANDS {
             if r != c {
                 let k = m[r][c] / m[c][c];
-                for col in c..EQ_BANDS {
-                    m[r][col] -= k * m[c][col];
+                let pivot = m[c];
+                for (dst, &src) in m[r][c..].iter_mut().zip(&pivot[c..]) {
+                    *dst -= k * src;
                 }
                 y[r] -= k * y[c];
             }

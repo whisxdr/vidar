@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use vidar_config::EngineSettings;
 use vidar_dsp::{
-    levels, process_mono_frame, AdaptiveGate, AutoTone, Denoiser, Frame, HighPass, OutputStage,
-    SpeechLeveler, Studio, TransientSuppressor, VoiceBands, VoiceEq, BANDS, FRAME_SIZE,
+    levels, process_mono_frame, AdaptiveGate, AutoTone, Denoiser, DryWetMixer, Frame, HighPass,
+    Limiter, OutputStage, SpeechLeveler, Studio, TransientSuppressor, VoiceBands, VoiceEq, BANDS,
+    FRAME_SIZE,
 };
 
 use crate::shared::{Controls, Meters};
@@ -26,6 +27,19 @@ pub struct Processor {
     studio: Studio,
     auto_tone: AutoTone,
     output: OutputStage,
+    mixer: DryWetMixer,
+    /// Safety limiter after the mix; only used when the mix is not fully wet.
+    mix_limiter: Limiter,
+    /// The gate's look-ahead delays audio one frame: part of the dry path's delay.
+    gate_lookahead: bool,
+    /// Frames left before the emergency bypass may release.
+    bypass_hold: u32,
+    /// Frames the load has been over the engage threshold.
+    bypass_over: u32,
+    /// The model is set aside while the chain is fully bypassed.
+    bypass_active: bool,
+    /// Frames left flushing the model with silence before it is heard again.
+    bypass_flush: usize,
     bands: VoiceBands,
     model: Option<Box<dyn Denoiser>>,
     model_rx: Receiver<ModelSwap>,
@@ -39,6 +53,18 @@ pub struct Processor {
 
 /// Longer than the slowest model's delay (DPDFNet, 50 ms = 5 frames), with margin.
 const MUTE_FLUSH_FRAMES: usize = 8;
+
+/// Longest dry path: DPDFNet's 2400 samples plus one frame of gate look-ahead.
+const MAX_DRY_DELAY: usize = 2880;
+/// Above this share of the 10 ms budget frames no longer fit in their time: go fully dry.
+const BYPASS_ENGAGE_LOAD: f64 = 1.0;
+/// Frames the load must stay over [`BYPASS_ENGAGE_LOAD`] before the bypass engages (5 s), so
+/// the CPU guard's model ladder (three one-second checks) is given time to act first.
+const BYPASS_ENGAGE_FRAMES: u32 = 500;
+/// Stay bypassed until the load has been below this for a while.
+const BYPASS_RELEASE_LOAD: f64 = 0.6;
+/// Frames the bypass stays engaged after the load drops (5 s), so it does not flap.
+const BYPASS_HOLD_FRAMES: u32 = 500;
 
 impl Processor {
     pub fn new(
@@ -78,6 +104,13 @@ impl Processor {
                 s
             },
             output: OutputStage::new(),
+            mixer: DryWetMixer::new(MAX_DRY_DELAY),
+            mix_limiter: Limiter::new(),
+            gate_lookahead: settings.gate.lookahead,
+            bypass_hold: 0,
+            bypass_over: 0,
+            bypass_active: false,
+            bypass_flush: 0,
             bands: VoiceBands::default(),
             model,
             model_rx,
@@ -156,6 +189,12 @@ impl Processor {
                 self.studio.reset();
                 self.output.reset();
                 self.bands.reset();
+                self.mixer.reset();
+                self.mix_limiter.reset();
+                self.bypass_active = false;
+                self.bypass_hold = 0;
+                self.bypass_over = 0;
+                self.bypass_flush = 0;
                 self.was_muted = true;
                 self.mute_flush = MUTE_FLUSH_FRAMES;
             }
@@ -186,11 +225,68 @@ impl Processor {
         self.was_muted = false;
         // Reading the clock is a few tens of nanoseconds and allocates nothing.
         let started = std::time::Instant::now();
+        // The dry path is the microphone signal before anything else touches it.
+        let dry = self.frame;
+
+        // Emergency bypass: sustained overload first, with a hold before releasing so the
+        // state does not flap. The CPU guard's model ladder runs before this engages.
+        let load = self.meters.current_load();
+        let external = c.emergency_bypass.load(Relaxed);
+        let auto = c.overload_bypass.load(Relaxed);
+        if external || (auto && load > BYPASS_ENGAGE_LOAD) {
+            self.bypass_over = self.bypass_over.saturating_add(1);
+        } else {
+            self.bypass_over = 0;
+        }
+        if external
+            || (auto && load > BYPASS_ENGAGE_LOAD && self.bypass_over >= BYPASS_ENGAGE_FRAMES)
+        {
+            self.bypass_active = true;
+            self.bypass_hold = BYPASS_HOLD_FRAMES;
+            self.bypass_flush = 0;
+        } else if self.bypass_active {
+            if load < BYPASS_RELEASE_LOAD {
+                self.bypass_hold = self.bypass_hold.saturating_sub(1);
+            } else {
+                self.bypass_hold = BYPASS_HOLD_FRAMES;
+            }
+            if self.bypass_hold == 0 {
+                self.bypass_active = false;
+                // Flush the model's delay line with silence before it is heard again, so the
+                // audio from before the bypass is not replayed.
+                self.bypass_flush = self.model.as_ref().map_or(MUTE_FLUSH_FRAMES, |m| {
+                    (m.delay_samples() / FRAME_SIZE).max(MUTE_FLUSH_FRAMES)
+                });
+            }
+        }
+        // While flushing (or ramping down) the output stays dry until the model is clean.
+        let bypass_audible = self.bypass_active || self.bypass_flush > 0;
+        if self.bypass_flush > 0 {
+            self.bypass_flush -= 1;
+            let mut silence = [0.0f32; FRAME_SIZE];
+            if let Some(m) = self.model.as_mut() {
+                m.process_frame(&mut silence);
+                m.align_level(-100.0);
+            }
+        }
+        // The model is skipped only once the mix is fully dry; during the 15 ms ramp its
+        // output is still heard.
+        let dry_only = bypass_audible && self.mixer.wet() == 0.0;
 
         self.gate.threshold = c.vad_threshold.get();
         self.gate.close_threshold = c.vad_close_threshold.get();
 
-        let model: Option<&mut dyn Denoiser> = if c.denoise.load(Relaxed) {
+        // The dry path must match the configured processing path, not the bypassed one, so
+        // the tap does not move every time the bypass engages.
+        let model_delay = if c.denoise.load(Relaxed) {
+            self.model.as_ref().map_or(0, |m| m.delay_samples())
+        } else {
+            0
+        };
+        let dry_delay = model_delay + if self.gate_lookahead { FRAME_SIZE } else { 0 };
+        self.mixer.set_delay(dry_delay);
+
+        let model: Option<&mut dyn Denoiser> = if c.denoise.load(Relaxed) && !dry_only {
             match self.model.as_mut() {
                 Some(m) => Some(m.as_mut()),
                 None => None,
@@ -245,6 +341,17 @@ impl Processor {
         if self.auto_tone.enabled() {
             self.auto_tone.analyze(&self.frame, &tone);
         }
+        // Mix the delayed dry signal back in. Fully wet and settled leaves the frame bit for
+        // bit untouched, so the default behaviour is unchanged.
+        let wet_target = if bypass_audible {
+            0.0
+        } else {
+            c.wet_mix.get() as f32
+        };
+        self.mixer.process(&dry, &mut self.frame, wet_target);
+        if !self.mixer.is_unity() {
+            self.mix_limiter.process(&mut self.frame);
+        }
         let out = levels(&self.frame);
         self.meters.publish(
             stats.speech_prob,
@@ -256,9 +363,16 @@ impl Processor {
         self.meters.publish_input_rms(stats.input_rms_db);
         // What apps hear, split into bands, for the live logo.
         self.meters.publish_bands(&self.bands.analyze(&self.frame));
-        // Share of the frame's 10 ms (480 samples at 48 kHz) the processing took.
+        // Share of the frame's 10 ms (480 samples at 48 kHz) the processing took, and the
+        // same measurement in the telemetry ring for percentiles and the real-time factor.
+        let elapsed = started.elapsed();
+        self.meters.publish_load(elapsed.as_secs_f64() / 0.010);
+        self.meters.publish_timing(
+            elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+            stats.model_us,
+        );
         self.meters
-            .publish_load(started.elapsed().as_secs_f64() / 0.010);
+            .publish_mix(self.mixer.wet(), bypass_audible, dry_delay);
     }
 
     pub fn active_model(&self) -> Option<&'static str> {
@@ -497,5 +611,62 @@ mod tests {
         p.push_interleaved(&vec![0.0f32; FRAME_SIZE], 1, &mut |_| {});
         assert_eq!(p.gate.threshold, 0.9);
         assert_eq!(p.gate.close_threshold, 0.67);
+    }
+
+    /// At 0% wet the output is the microphone signal, delayed by the gate's look-ahead once
+    /// the delay crossfade and the wet ramp have settled.
+    #[test]
+    fn wet_mix_zero_is_the_delayed_dry_input() {
+        let (mut p, controls, _, _, _) = setup(None);
+        controls.wet_mix.set(0.0);
+        let x: Vec<f32> = (0..FRAME_SIZE * 6).map(|i| i as f32 * 1e-5).collect();
+        let mut out = Vec::new();
+        for chunk in x.chunks(FRAME_SIZE) {
+            p.push_interleaved(chunk, 1, &mut |f| out.extend_from_slice(f));
+        }
+        // 480 samples of delay crossfade and 720 of wet ramp: settled within two frames.
+        for i in FRAME_SIZE * 2..out.len() {
+            assert_eq!(out[i], x[i - FRAME_SIZE], "sample {i}");
+        }
+    }
+
+    /// Sustained overload (or an outside request) goes fully dry and stops running the
+    /// model; when it clears, the bypass is held, the model is flushed with silence and the
+    /// wet path comes back.
+    #[test]
+    fn emergency_bypass_stops_the_model_and_recovers() {
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let heard_sound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut p, controls, meters, _, _) = setup(Some(Box::new(Spy {
+            frames: frames.clone(),
+            heard_sound: heard_sound.clone(),
+        })));
+        controls.emergency_bypass.store(true, Relaxed);
+        for _ in 0..3 {
+            p.push_interleaved(&vec![0.1f32; FRAME_SIZE], 1, &mut |_| {});
+        }
+        assert_eq!(meters.snapshot().mix_wet, 0.0, "ramped fully dry");
+        assert!(meters.snapshot().bypassed);
+        let during = frames.load(Relaxed);
+        for _ in 0..10 {
+            p.push_interleaved(&vec![0.1f32; FRAME_SIZE], 1, &mut |_| {});
+        }
+        assert_eq!(frames.load(Relaxed), during, "the model is skipped");
+
+        controls.emergency_bypass.store(false, Relaxed);
+        for _ in 0..BYPASS_HOLD_FRAMES as usize - 1 {
+            p.push_interleaved(&vec![0.1f32; FRAME_SIZE], 1, &mut |_| {});
+        }
+        assert_eq!(frames.load(Relaxed), during, "held while bypassed");
+        assert!(meters.snapshot().bypassed);
+        for _ in 0..MUTE_FLUSH_FRAMES + 2 {
+            p.push_interleaved(&vec![0.1f32; FRAME_SIZE], 1, &mut |_| {});
+        }
+        assert!(
+            frames.load(Relaxed) >= during + MUTE_FLUSH_FRAMES,
+            "the model is flushed before it is heard again"
+        );
+        assert!(!meters.snapshot().bypassed);
+        assert!(meters.snapshot().mix_wet > 0.0, "the wet path returns");
     }
 }

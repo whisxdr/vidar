@@ -283,6 +283,67 @@ a driver without the newer Windows audio interface, or a Bluetooth headset). *Ra
 signal* (off by default) asks Windows to skip the microphone driver's own effects, such as
 built-in noise suppression or automatic volume, which can work against Vidar's processing.
 
+## Mixing the original back in
+
+Sound → Noise removal (`wet_mix` in the settings file) sets how much of the cleaned voice is
+in the output. At 100% (the default) you hear only the cleaned signal; lower values blend the
+microphone back in, which keeps a little room noise but can sound more natural.
+
+The two paths are delay-compensated. The model and the gate's look-ahead delay the cleaned
+signal by up to 60 ms, so the microphone signal is kept in a preallocated ring and read out
+with exactly the same delay before the two are mixed. Without that, the same voice arriving
+twice a few milliseconds apart would comb-filter: hollow, phasey, doubled. When the delay
+changes (a mode switch), the dry tap crossfades over 10 ms, and the wet share moves in a
+straight line over 15 ms, so neither steps or clicks. A short limiter follows the mix, so
+turning noise removal down cannot make the output clip.
+
+### Overload bypass
+
+The CPU guard (see [Saving work](#saving-work)) steps the mode down first. If the processor
+is still overloaded after that, Vidar goes fully dry instead of letting the audio crackle or
+drop out: the chain and the model are skipped and you hear the delayed raw microphone until
+there is room again. It engages after 5 s of sustained overload and stays for 5 s after the
+load falls below 60%, so it does not flap; on release the model is flushed with silence, so
+speech from before the bypass is not replayed. The *Bypass on overload* switch in the
+Performance card (`overload_bypass`, on by default) turns it off. While it is active, the
+card says "Bypassed: you hear the raw microphone".
+
+## Performance and diagnostics
+
+Every frame's processing time is measured on the audio thread and published through a
+bounded lock-free ring ([shared.rs](../crates/vidar-audio/src/shared.rs)): the audio thread
+never waits for the window. The Performance card on the Home tab reads it and shows:
+
+- **P99 frame time** as a share of the 10 ms budget, with the mean share (the real-time
+  factor) underneath; amber above 50%, red above 75%.
+- **Mean, P95, P99 and worst frame**, and the model's own mean and P99.
+- **Missed deadlines**: frames that took longer than their 10 ms.
+- **Latency (estimated)**: capture buffer + mix + queue + output buffer, listed separately,
+  so you can see where the delay comes from.
+- **Glitches, underruns, overruns**, and device errors, restarts and fallbacks since start.
+- **Model / backend** in use, the *Bypass on overload* switch, and **Reset statistics**,
+  which drops the counters without stopping the audio.
+
+## Comparing modes
+
+The Sound tab records a short clip (up to 20 seconds, played on your speakers and not saved
+unless you export) and runs it through every mode, so you compare on your own voice and
+room. Each version is:
+
+- **Loudness-matched** to your recording, so you do not prefer a mode just because it is
+  louder: the gain is measured over the frames that carry sound, clamped to ±12 dB.
+- **Latency-aligned** against your recording by normalized cross-correlation over the first
+  half second, searched within ±10 ms; a tile is marked aligned when it lands within 2 ms.
+- **Crossfaded** when you switch versions: a gain-complementary Hann fade, so the sum stays
+  smooth and the loudness does not bump.
+
+Each tile shows the noise removed in pauses, the change in voice level, delay, processor use
+and the loudness match; the star marks the best trade-off (the most noise removed without
+noticeably lowering the voice). **Blind test** hides the mode names (they become A, B, C...)
+and the star, so you judge by ear. **Export WAVs** writes your recording, every version at
+its matched loudness, and `metrics.json` with the measured numbers to
+`%USERPROFILE%\Music\Vidar Comparisons\comparison`.
+
 ## Saving work
 
 - **Nobody listening.** Four times a second Vidar asks Windows whether any app is recording

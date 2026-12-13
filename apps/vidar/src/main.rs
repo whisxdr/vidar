@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod comparison_export;
 mod logging;
 mod theme;
 mod tray;

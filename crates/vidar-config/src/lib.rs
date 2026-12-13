@@ -80,6 +80,9 @@ pub struct Config {
     /// Auto tone (a learned correction towards a studio microphone). Follows
     /// `mic_fix == "auto"`.
     pub auto_tone: bool,
+    /// Share of the processed signal in the output, 0..=1 (1 = fully processed). The rest is
+    /// the microphone signal, delayed to line up with the processed path.
+    pub wet_mix: f64,
 
     /// True while the Windows default mic is switched to the cable (crash recovery).
     pub is_swapped: bool,
@@ -113,6 +116,9 @@ pub struct Config {
     /// `"voice"` (Voice HD to Voice, no further) or `"any"` (down to the filter and gate
     /// alone).
     pub cpu_fallback: String,
+    /// Go fully dry (skipping the noise model) when the processor stays overloaded even
+    /// after the mode steps down, so the call keeps working.
+    pub overload_bypass: bool,
 
     /// Keys this version does not know about, kept as-is.
     #[serde(flatten)]
@@ -134,6 +140,7 @@ impl Default for Config {
             denoise_engine: "dpdfnet".into(),
             studio_sound: false,
             auto_tone: false,
+            wet_mix: 1.0,
             is_swapped: false,
             original_mic_id: None,
             cable_capture_id: None,
@@ -146,6 +153,7 @@ impl Default for Config {
             mic_profiles: std::collections::BTreeMap::new(),
             pause_when_unused: true,
             cpu_fallback: "any".into(),
+            overload_bypass: true,
             extra: Map::new(),
         }
     }
@@ -218,6 +226,7 @@ impl Config {
         }
         self.vad_threshold = finite_or(self.vad_threshold, 0.70).clamp(0.05, 0.99);
         self.mic_boost_db = finite_or(self.mic_boost_db, 0.0).clamp(0.0, 30.0);
+        self.wet_mix = finite_or(self.wet_mix, 1.0).clamp(0.0, 1.0);
         // Earlier versions had one voice tone: move it into the equalizer choice (Broadcast,
         // the curve Podcast voice uses, is kept only with Podcast voice).
         let legacy = self.eq_preset.trim().to_ascii_lowercase();

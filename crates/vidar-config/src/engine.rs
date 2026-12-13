@@ -23,6 +23,10 @@ pub struct EngineSettings {
     pub studio: bool,
     /// Auto tone (a learned equaliser correction on top of the voice tone).
     pub auto_tone: bool,
+    /// Share of the processed signal in the output, 0..=1 (1 = fully processed).
+    pub wet_mix: f64,
+    /// Go fully dry when the processor stays overloaded (see `Config::overload_bypass`).
+    pub overload_bypass: bool,
 }
 
 /// Output gain after the model (before boost).
@@ -69,6 +73,8 @@ impl EngineSettings {
             eq_db: cfg.eq_gains_db(),
             studio: cfg.studio_sound,
             auto_tone: cfg.auto_tone,
+            wet_mix: cfg.wet_mix,
+            overload_bypass: cfg.overload_bypass,
         }
     }
 }

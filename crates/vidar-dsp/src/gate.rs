@@ -120,8 +120,8 @@ impl<const N: usize> Ring<N> {
         self.len = 0;
     }
     fn copy_into<'a>(&self, out: &'a mut [f64; N]) -> &'a mut [f64] {
-        for i in 0..self.len {
-            out[i] = self.buf[(self.start + i) % N];
+        for (i, slot) in out.iter_mut().take(self.len).enumerate() {
+            *slot = self.buf[(self.start + i) % N];
         }
         &mut out[..self.len]
     }

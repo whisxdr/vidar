@@ -13,6 +13,8 @@ pub struct FrameStats {
     pub input_rms_db: f64,
     /// Gain the gate applied at the end of the frame.
     pub gate_gain: f64,
+    /// Denoiser inference time alone, in microseconds (0 when no model ran).
+    pub model_us: u32,
 }
 
 /// The single-frame chain shared by the live engine, the voice test and the file cleaner:
@@ -58,12 +60,16 @@ pub fn process_mono_frame(
 
     let mut level_db = input.rms_db;
     let mut gate_level_db = None;
+    let mut model_us = 0u32;
     let speech_prob = match denoiser {
         Some(d) => {
             for x in frame.iter_mut() {
                 *x *= PCM_SCALE;
             }
+            // Reading the clock is a few tens of nanoseconds and allocates nothing.
+            let started = std::time::Instant::now();
             let p = d.process_frame(frame);
+            model_us = started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
             for x in frame.iter_mut() {
                 *x /= PCM_SCALE;
             }
@@ -99,6 +105,7 @@ pub fn process_mono_frame(
         input_peak_db: input.peak_db,
         input_rms_db: input.rms_db,
         gate_gain,
+        model_us,
     }
 }
 

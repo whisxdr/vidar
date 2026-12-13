@@ -2,6 +2,7 @@
 //! number of settings (offline, faster than real time) to compare them, and play any
 //! version on the speakers. Audio stays in memory only.
 
+use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -117,8 +118,10 @@ pub fn record_raw(
 pub struct Processed {
     /// Same length as the original and aligned with it sample for sample.
     pub samples: Vec<f32>,
-    /// Processing time as a percentage of one CPU core in real time.
-    pub cpu_percent: f64,
+    /// Processing time in seconds, excluding the warm-up frames.
+    pub processing_secs: f64,
+    /// Real-time factor: processing time over the audio duration (1.0 = real time).
+    pub rtf: f64,
     /// Input-to-output delay of the chain in milliseconds.
     pub delay_ms: f64,
 }
@@ -155,8 +158,9 @@ pub fn process(
     let timed_secs = (original.len() - warm) as f64 / f64::from(SAMPLE_RATE);
     Processed {
         samples,
-        cpu_percent: if timed_secs > 0.0 {
-            elapsed / timed_secs * 100.0
+        processing_secs: elapsed,
+        rtf: if timed_secs > 0.0 {
+            elapsed / timed_secs
         } else {
             0.0
         },
@@ -238,6 +242,109 @@ pub fn metrics(original: &[f32], processed: &[f32], speech_prob: Option<&[f64]>)
         voice_change_db: median_change(&speech).clamp(-40.0, 20.0),
         speech_detected,
     }
+}
+
+/// Largest gain loudness matching may apply (dB), so a very quiet version is not blown up.
+pub const MAX_MATCH_GAIN_DB: f64 = 12.0;
+
+/// RMS level in dBFS of the 10 ms frames of `samples` where `probs` says someone talks, or
+/// `None` when there is too little speech.
+pub fn speech_level_db(samples: &[f32], probs: &[f64]) -> Option<f64> {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for (frame, &p) in samples.as_chunks::<FRAME_SIZE>().0.iter().zip(probs) {
+        let pw = frame
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / FRAME_SIZE as f64;
+        if p > 0.6 && pw > 1e-7 {
+            sum += pw;
+            n += 1;
+        }
+    }
+    (n >= 40).then(|| 10.0 * (sum / n as f64).log10())
+}
+
+/// Gain in dB that makes `candidate` as loud as `reference`, so switching versions while
+/// comparing is fair. Measured as RMS over the frames that carry sound in either (pauses do
+/// not decide it), limited to ±[`MAX_MATCH_GAIN_DB`].
+pub fn loudness_gain_db(reference: &[f32], candidate: &[f32]) -> f64 {
+    let n = reference.len().min(candidate.len());
+    let power =
+        |x: &[f32]| x.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / FRAME_SIZE as f64;
+    let (mut pr, mut pc, mut used) = (0.0f64, 0.0f64, 0usize);
+    for i in 0..n / FRAME_SIZE {
+        let r = &reference[i * FRAME_SIZE..(i + 1) * FRAME_SIZE];
+        let c = &candidate[i * FRAME_SIZE..(i + 1) * FRAME_SIZE];
+        let (rp, cp) = (power(r), power(c));
+        if rp.max(cp) > 1e-6 {
+            pr += rp;
+            pc += cp;
+            used += 1;
+        }
+    }
+    if used == 0 || pc <= 1e-20 {
+        return 0.0;
+    }
+    (10.0 * (pr / pc).log10()).clamp(-MAX_MATCH_GAIN_DB, MAX_MATCH_GAIN_DB)
+}
+
+/// How a processed version lines up with the original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Alignment {
+    /// Samples the version arrives late (+) or early (-) against the original.
+    pub offset: i64,
+    /// Within the tolerance: switching versions is heard as seamless.
+    pub ok: bool,
+}
+
+/// Offset below which two versions count as aligned (2 ms).
+const ALIGN_TOLERANCE: i64 = 96;
+/// Longest delay searched when aligning (10 ms).
+const MAX_ALIGN: i64 = 480;
+
+/// Find the sample offset of `candidate` against `reference` by normalized
+/// cross-correlation, on the first half second and within ±10 ms.
+pub fn alignment(reference: &[f32], candidate: &[f32]) -> Alignment {
+    let n = reference.len().min(candidate.len());
+    let window = n.min(SAMPLE_RATE as usize / 2);
+    if window < 2 * FRAME_SIZE {
+        return Alignment {
+            offset: 0,
+            ok: true,
+        };
+    }
+    let mut best = (0i64, f64::MIN);
+    for d in -MAX_ALIGN..=MAX_ALIGN {
+        let (mut dot, mut er, mut ec) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, &r) in reference.iter().enumerate().take(window) {
+            let j = i as i64 + d;
+            if j < 0 || j >= n as i64 {
+                continue;
+            }
+            let (a, b) = (f64::from(r), f64::from(candidate[j as usize]));
+            dot += a * b;
+            er += a * a;
+            ec += b * b;
+        }
+        if er <= 1e-12 || ec <= 1e-12 {
+            continue;
+        }
+        let score = dot / (er * ec).sqrt();
+        if score > best.1 {
+            best = (d, score);
+        }
+    }
+    Alignment {
+        offset: best.0,
+        ok: best.0.abs() <= ALIGN_TOLERANCE,
+    }
+}
+
+/// Crossfade gain of the version being switched to at `u` (0 = old, 1 = new): a Hann ramp.
+/// Gain-complementary, so the same voice in both versions sums to unity with no loudness bump.
+pub fn switch_gain(u: f32) -> f32 {
+    0.5 - 0.5 * (PI * u.clamp(0.0, 1.0)).cos()
 }
 
 /// The finishing touches applied while a test recording plays, so changing them is heard at
@@ -338,8 +445,8 @@ pub fn play(
                         let i = at(written + k);
                         let mut s = track(heard_track)[i];
                         if let Some((old, left)) = fade {
-                            let g = left as f32 / SWITCH_FADE as f32;
-                            s = s * (1.0 - g) + track(old)[i] * g;
+                            let g = switch_gain(1.0 - left as f32 / SWITCH_FADE as f32);
+                            s = s * g + track(old)[i] * (1.0 - g);
                             fade = if left > 1 {
                                 Some((old, left - 1))
                             } else {
@@ -392,6 +499,13 @@ mod tests {
     use super::*;
     use vidar_config::Config;
 
+    /// A sine of `n` samples at `amplitude`.
+    fn tone(n: usize, amplitude: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| amplitude * (i as f32 * 0.05).sin())
+            .collect()
+    }
+
     #[test]
     fn peaks_cover_the_clip() {
         let s: Vec<f32> = (0..1000)
@@ -400,6 +514,58 @@ mod tests {
         let p = peaks(&s, 10);
         assert_eq!(p.len(), 10);
         assert_eq!(p[5], 0.8);
+    }
+
+    /// Matching a version to the recording's loudness lifts a half-amplitude copy by 6 dB.
+    #[test]
+    fn loudness_matching_equalizes_levels() {
+        let a = tone(4800, 0.5);
+        let half: Vec<f32> = a.iter().map(|s| s * 0.5).collect();
+        let g = loudness_gain_db(&a, &half);
+        assert!((g - 6.0206).abs() < 0.1, "gain {g}");
+        assert_eq!(loudness_gain_db(&a, &a), 0.0);
+    }
+
+    /// A far quieter version is lifted only up to the limit (and a louder one lowered).
+    #[test]
+    fn loudness_matching_is_bounded() {
+        let a = tone(4800, 0.5);
+        let quiet: Vec<f32> = a.iter().map(|s| s * 1e-4).collect();
+        assert_eq!(loudness_gain_db(&a, &quiet), MAX_MATCH_GAIN_DB);
+        assert_eq!(loudness_gain_db(&quiet, &a), -MAX_MATCH_GAIN_DB);
+    }
+
+    /// The offset search finds a deliberate delay, and flags whether it is audible.
+    #[test]
+    fn alignment_finds_the_offset() {
+        let mut seed = 1u32;
+        let x: Vec<f32> = (0..9600)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect();
+        let same = alignment(&x, &x);
+        assert_eq!(same.offset, 0);
+        assert!(same.ok);
+        for (shift, ok) in [(50usize, true), (200, false)] {
+            let mut late = vec![0.0; shift];
+            late.extend_from_slice(&x);
+            let a = alignment(&x, &late);
+            assert_eq!(a.offset, shift as i64);
+            assert_eq!(a.ok, ok, "shift {shift}");
+        }
+    }
+
+    /// The crossfade ramps from the old version to the new without a loudness bump.
+    #[test]
+    fn crossfade_is_gain_complementary() {
+        assert!(switch_gain(0.0).abs() < 1e-6);
+        assert!((switch_gain(1.0) - 1.0).abs() < 1e-6);
+        for u in 0..=10 {
+            let u = u as f32 / 10.0;
+            assert!((switch_gain(u) + switch_gain(1.0 - u) - 1.0).abs() < 1e-6);
+        }
     }
 
     /// Speech bursts over steady noise: the chain must cut the pauses and keep the bursts.
